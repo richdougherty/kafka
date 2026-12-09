@@ -673,6 +673,20 @@ public class TransactionManager {
         this.partitionsToRewriteSequences.add(tp);
     }
 
+    /**
+     * The epoch bump gives the in-flight batches of the partitions to rewrite new sequences under the new epoch. A
+     * batch that may already be in the log can't be given new ones: the broker would not recognise its retry as a
+     * duplicate and would write it again. So the bump waits until such batches have completed.
+     */
+    private boolean hasInflightBatchToRewriteThatMayHaveBeenAppended() {
+        for (TopicPartition topicPartition : this.partitionsToRewriteSequences) {
+            TxnPartitionEntry entry = this.txnPartitionMap.get(topicPartition);
+            if (entry != null && entry.hasInflightBatchThatMayHaveBeenAppended())
+                return true;
+        }
+        return false;
+    }
+
     private void bumpIdempotentProducerEpoch() {
         if (this.producerIdAndEpoch.epoch == Short.MAX_VALUE) {
             resetIdempotentProducerId();
@@ -693,7 +707,7 @@ public class TransactionManager {
 
     synchronized void bumpIdempotentEpochAndResetIdIfNeeded() {
         if (!isTransactional()) {
-            if (clientSideEpochBumpRequired) {
+            if (clientSideEpochBumpRequired && !hasInflightBatchToRewriteThatMayHaveBeenAppended()) {
                 bumpIdempotentProducerEpoch();
             }
             if (currentState != State.INITIALIZING && !hasProducerId()) {
@@ -1054,6 +1068,13 @@ public class TransactionManager {
 
     synchronized boolean canRetry(ProduceResponse.PartitionResponse response, ProducerBatch batch) {
         Errors error = response.error;
+
+        // An out of order sequence shows that the broker does not have the batch: it would have recognised it as a
+        // duplicate. After any other error but an unknown producer id, the batch may be in the log.
+        if (error == Errors.OUT_OF_ORDER_SEQUENCE_NUMBER)
+            batch.setMayHaveBeenAppended(false);
+        else if (error != Errors.UNKNOWN_PRODUCER_ID)
+            batch.setMayHaveBeenAppended(true);
 
         // An UNKNOWN_PRODUCER_ID means that we have lost the producer state on the broker. Depending on the log start
         // offset, we may want to retry these, as described for each case below. If none of those apply, then for the

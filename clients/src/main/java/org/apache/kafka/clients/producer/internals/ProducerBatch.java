@@ -84,6 +84,9 @@ public class ProducerBatch {
     private long drainedMs;
     private boolean retry;
     private boolean reopened;
+    // Set when the last attempt failed with an error that does not show the batch is absent from the log. The batch
+    // may already be in the log, so only a retry with the same producer id, epoch and sequence is safe.
+    private boolean mayHaveBeenAppended;
 
     // Tracks the current-leader's epoch to which this batch would be sent, in the current to produce the batch.
     private OptionalInt currentLeaderEpoch;
@@ -496,6 +499,14 @@ public class ProducerBatch {
 
     boolean isSplitBatch() {
         return isSplitBatch;
+    }
+
+    void setMayHaveBeenAppended(boolean mayHaveBeenAppended) {
+        this.mayHaveBeenAppended = mayHaveBeenAppended;
+    }
+
+    boolean mayHaveBeenAppended() {
+        return mayHaveBeenAppended;
     }
 
     /**

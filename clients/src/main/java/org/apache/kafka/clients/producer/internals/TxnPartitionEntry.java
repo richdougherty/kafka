@@ -101,6 +101,14 @@ class TxnPartitionEntry {
         return OptionalInt.empty();
     }
 
+    boolean hasInflightBatchThatMayHaveBeenAppended() {
+        for (ProducerBatch batch : inflightBatchesBySequence) {
+            if (batch.mayHaveBeenAppended())
+                return true;
+        }
+        return false;
+    }
+
     boolean hasInflightBatches() {
         return !inflightBatchesBySequence.isEmpty();
     }

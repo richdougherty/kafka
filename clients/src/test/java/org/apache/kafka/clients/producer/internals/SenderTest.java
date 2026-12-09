@@ -1710,6 +1710,93 @@ public class SenderTest {
     }
 
     @Test
+    public void testEpochBumpDoesNotRenumberBatchThatMayHaveBeenAppended() throws Exception {
+        final long producerId = 343434L;
+        TransactionManager transactionManager = createTransactionManager();
+        setupWithTransactionState(transactionManager);
+        prepareAndReceiveInitProducerId(producerId, Errors.NONE);
+
+        // Two batches in flight to the same partition, with sequences 0 and 1.
+        Future<RecordMetadata> request1 = appendToAccumulator(tp0);
+        sender.runOnce();
+        Future<RecordMetadata> request2 = appendToAccumulator(tp0);
+        sender.runOnce();
+        assertEquals(2, client.inFlightRequestCount());
+
+        // The first batch is written to the log, but the broker reports a retriable error, so it is retried.
+        sendIdempotentProducerResponse(0, 0, tp0, Errors.NOT_ENOUGH_REPLICAS_AFTER_APPEND, -1L, -1L);
+        sender.runOnce();
+        assertFalse(request1.isDone());
+
+        // The second batch is rejected with a non-retriable error, which requests an epoch bump.
+        sendIdempotentProducerResponse(0, 1, tp0, Errors.INVALID_RECORD, -1L, -1L);
+        sender.runOnce();
+        assertFutureFailure(request2, InvalidRecordException.class);
+
+        // The retry of the first batch must keep the epoch and sequence it was written with, so that the broker
+        // recognises it as a duplicate instead of writing it again.
+        time.sleep(RETRY_BACKOFF_MS);
+        sender.runOnce();
+        sender.runOnce();
+        sendIdempotentProducerResponse(0, 0, tp0, Errors.NONE, 0L, -1L);
+        sender.runOnce();
+        assertEquals(0, request1.get().offset());
+
+        // The next batch starts the new epoch at sequence 0.
+        Future<RecordMetadata> request3 = appendToAccumulator(tp0);
+        sender.runOnce();
+        sender.runOnce();
+        assertEquals((short) 1, transactionManager.producerIdAndEpoch().epoch);
+        sendIdempotentProducerResponse(1, 0, tp0, Errors.NONE, 1L, -1L);
+        sender.runOnce();
+        assertEquals(1, request3.get().offset());
+    }
+
+    @Test
+    public void testEpochBumpWaitsForBatchThatMayHaveBeenAppendedThenRenumbersLaterBatches() throws Exception {
+        final long producerId = 343434L;
+        TransactionManager transactionManager = createTransactionManager();
+        setupWithTransactionState(transactionManager);
+        prepareAndReceiveInitProducerId(producerId, Errors.NONE);
+
+        // Three batches in flight to the same partition, with sequences 0, 1 and 2.
+        Future<RecordMetadata> request1 = appendToAccumulator(tp0);
+        sender.runOnce();
+        Future<RecordMetadata> request2 = appendToAccumulator(tp0);
+        sender.runOnce();
+        Future<RecordMetadata> request3 = appendToAccumulator(tp0);
+        sender.runOnce();
+        assertEquals(3, client.inFlightRequestCount());
+
+        // The first batch may have been written, the second is rejected, and the third is out of order because of
+        // the gap the second leaves.
+        sendIdempotentProducerResponse(0, 0, tp0, Errors.NOT_ENOUGH_REPLICAS_AFTER_APPEND, -1L, -1L);
+        sender.runOnce();
+        sendIdempotentProducerResponse(0, 1, tp0, Errors.INVALID_RECORD, -1L, -1L);
+        sender.runOnce();
+        assertFutureFailure(request2, InvalidRecordException.class);
+        sendIdempotentProducerResponse(0, 2, tp0, Errors.OUT_OF_ORDER_SEQUENCE_NUMBER, -1L, -1L);
+        sender.runOnce();
+
+        // The first batch is retried with its original epoch and sequence, and deduplicated by the broker.
+        time.sleep(RETRY_BACKOFF_MS);
+        sender.runOnce();
+        sender.runOnce();
+        sendIdempotentProducerResponse(0, 0, tp0, Errors.NONE, 0L, -1L);
+        sender.runOnce();
+        assertEquals(0, request1.get().offset());
+
+        // Once it has completed, the epoch is bumped and the third batch is sent as the new epoch's sequence 0.
+        time.sleep(RETRY_BACKOFF_MS);
+        sender.runOnce();
+        sender.runOnce();
+        assertEquals((short) 1, transactionManager.producerIdAndEpoch().epoch);
+        sendIdempotentProducerResponse(1, 0, tp0, Errors.NONE, 1L, -1L);
+        sender.runOnce();
+        assertEquals(1, request3.get().offset());
+    }
+
+    @Test
     public void testUnresolvedSequencesAreNotFatal() throws Exception {
         ProducerIdAndEpoch producerIdAndEpoch = new ProducerIdAndEpoch(123456L, (short) 0);
         apiVersions.update("0", NodeApiVersions.create(ApiKeys.INIT_PRODUCER_ID.id, (short) 0, (short) 3));
